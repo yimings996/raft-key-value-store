@@ -102,6 +102,8 @@ type Raft struct {
 	log     []LogEntry
 
 	heartbeatDeadline time.Time
+	nextIndex         []int // Next log position to send per peer.
+	matchIndex        []int // Highest confirmed matching position per peer.
 }
 
 func (rf *Raft) resetElectionDeadlineLocked() {
@@ -186,6 +188,12 @@ func (rf *Raft) startElectionLocked() {
 // Caller must hold rf.mux.
 func (rf *Raft) becomeLeaderLocked() {
 	rf.state = leader
+	rf.nextIndex = make([]int, len(rf.peers))
+	rf.matchIndex = make([]int, len(rf.peers))
+	for peer := range rf.peers {
+		rf.nextIndex[peer] = len(rf.log)
+	}
+	rf.matchIndex[rf.me] = len(rf.log) - 1
 	rf.broadcastHeartbeatLocked()
 }
 
@@ -349,9 +357,17 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 		return
 	}
 
-	if len(args.Entries) != 0 {
-		// TODO: Implement nonempty log replication later.
-		return
+	for i, entry := range args.Entries {
+		index := args.PrevLogIndex + 1 + i
+		if index >= len(rf.log) {
+			rf.log = append(rf.log, args.Entries[i:]...)
+			break
+		}
+		if rf.log[index].Term != entry.Term {
+			// Preserve the matching prefix and replace the conflicting suffix.
+			rf.log = append(rf.log[:index], args.Entries[i:]...)
+			break
+		}
 	}
 
 	reply.Success = true
@@ -475,13 +491,17 @@ func (rf *Raft) sendAppendEntries(server int, args *AppendEntriesArgs, reply *Ap
 // The third return value is true if this server believes it is
 // the leader
 func (rf *Raft) PutCommand(command interface{}) (int, int, bool) {
-	index := -1
-	term := -1
-	isLeader := true
-
-	// Your code here (3B)
-
-	return index, term, isLeader
+	rf.mux.Lock()
+	defer rf.mux.Unlock()
+	term := rf.currentTerm
+	if rf.stopped || rf.state != leader {
+		return -1, term, false
+	}
+	rf.log = append(rf.log, LogEntry{Term: term, Command: command})
+	index := len(rf.log) - 1
+	rf.matchIndex[rf.me] = index
+	rf.nextIndex[rf.me] = index + 1
+	return index, term, true
 }
 
 // Stop
