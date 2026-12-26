@@ -1,63 +1,13 @@
-//
-// raft.go
-// =======
-// Write your code in this file
-// We will use the original version of all other
-// files for testing
-//
-
+// Package raft implements fixed-membership Raft consensus.
 package raft
 
-//
-// API
-// ===
-// This is an outline of the API that your raft implementation should
-// expose.
-//
-// rf = NewPeer(...)
-//   Create a new Raft server.
-//
-// rf.PutCommand(command interface{}) (index, term, isleader)
-//   PutCommand agreement on a new log entry
-//
-// rf.GetState() (me, term, isLeader)
-//   Ask a Raft peer for "me" (see line 58), its current term, and whether it thinks it
-//   is a leader
-//
-// ApplyCommand
-//   Each time a new entry is committed to the log, each Raft peer
-//   should send an ApplyCommand to the service (e.g. tester) on the
-//   same server, via the applyCh channel passed to NewPeer()
-//
-
 import (
-	"fmt"
-	"io/ioutil"
-	"log"
+	"github.com/cmu440/rpc"
 	"math/rand"
-	"os"
 	"sync"
 	"time"
-
-	"github.com/cmu440/rpc"
 )
 
-// Set to false to disable debug logs completely
-// Make sure to set kEnableDebugLogs to false before submitting
-const kEnableDebugLogs = true
-
-// Set to true to log to stdout instead of file
-const kLogToStdout = true
-
-// Change this to output logs to a different directory
-const kLogOutputDir = "./raftlogs/"
-
-// ApplyCommand
-// ========
-//
-// As each Raft peer becomes aware that successive log entries are
-// committed, the peer should send an ApplyCommand to the service (or
-// tester) on the same server, via the applyCh passed to NewPeer()
 type ApplyCommand struct {
 	Index   int
 	Command interface{}
@@ -81,21 +31,21 @@ type LogEntry struct {
 }
 
 type Raft struct {
-	mux   sync.Mutex       // Lock to protect shared access to this peer's state
-	peers []*rpc.ClientEnd // RPC end points of all peers
-	me    int              // this peer's index into peers[]
-	// You are expected to create reasonably clear log files before asking a
-	// debugging question on Piazza or OH. Use of this logger is optional, and
-	// you are free to remove it completely.
-	logger *log.Logger // We provide you with a separate logger per peer.
-
+	mux         sync.Mutex // Lock to protect shared access to this peer's state
+	peers       []Endpoint
+	me          int
+	store       *journal
+	commitIndex int
+	applyCh     chan ApplyCommand
+	applyWake   chan struct{}
+	done        chan struct{}
+	wake        []chan struct{}
+	batch       int
+	storageErr  error
 	currentTerm int // Current election term.
 	votedFor    int // Peer voted for in this term; -1 means nobody.
 	state       int // follower, candidate, or leader.
 
-	// Your data here (3A, 3B).
-	// Look at the Raft paper's Figure 2 for a description of what
-	// state a Raft peer should maintain
 	electionDeadline time.Time
 
 	stopped bool
@@ -126,6 +76,9 @@ func (rf *Raft) startElectionLocked() {
 	// 4. Reset the election deadline.
 	rf.resetElectionDeadlineLocked()
 
+	if !rf.saveLocked(len(rf.log)) {
+		return
+	}
 	term := rf.currentTerm
 	votes := 1
 	majority := len(rf.peers)/2 + 1
@@ -165,6 +118,7 @@ func (rf *Raft) startElectionLocked() {
 				rf.state = follower
 				rf.currentTerm = reply.Term
 				rf.votedFor = -1
+				rf.saveLocked(len(rf.log))
 				return
 			}
 
@@ -178,9 +132,6 @@ func (rf *Raft) startElectionLocked() {
 			if majority <= votes {
 				rf.becomeLeaderLocked()
 			}
-			return
-
-			// Process this reply in the order described below.
 		}(peer)
 	}
 }
@@ -193,52 +144,91 @@ func (rf *Raft) becomeLeaderLocked() {
 	for peer := range rf.peers {
 		rf.nextIndex[peer] = len(rf.log)
 	}
-	rf.matchIndex[rf.me] = len(rf.log) - 1
+	// A current-term barrier commits inherited entries after a restart.
+	if rf.store != nil {
+		if _, ok := rf.appendLocked(nil); !ok {
+			return
+		}
+	} else {
+		rf.matchIndex[rf.me] = len(rf.log) - 1
+	}
 	rf.broadcastHeartbeatLocked()
 }
 
-// Caller must hold rf.mux. RPC goroutines process replies under the same lock.
+// Each worker owns one outstanding RPC. Coalesce additional wakeups.
 func (rf *Raft) broadcastHeartbeatLocked() {
-	if rf.stopped || rf.state != leader {
-		return
-	}
-	term := rf.currentTerm
-	lastIndex := len(rf.log) - 1
-	args := AppendEntriesArgs{
-		Term:         term,
-		LeaderID:     rf.me,
-		PrevLogIndex: lastIndex,
-		PrevLogTerm:  rf.log[lastIndex].Term,
-		Entries:      nil,
-		LeaderCommit: 0, // Real commit tracking comes with log replication.
-	}
 	rf.heartbeatDeadline = time.Now().Add(heartbeatInterval)
+	for _, ch := range rf.wake {
+		signal(ch)
+	}
+}
 
-	for peer := range rf.peers {
-		if peer == rf.me {
+func signal(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (rf *Raft) replicate(server int) {
+	for {
+		select {
+		case <-rf.done:
+			return
+		case <-rf.wake[server]:
+		}
+		rf.mux.Lock()
+		if rf.stopped || rf.state != leader {
+			rf.mux.Unlock()
 			continue
 		}
-		go func(server int) {
-			var reply AppendEntriesReply
-			if !rf.sendAppendEntries(server, &args, &reply) {
-				return
-			}
-			rf.mux.Lock()
-			defer rf.mux.Unlock()
-			if rf.stopped {
-				return
-			}
-			if reply.Term > rf.currentTerm {
-				rf.currentTerm = reply.Term
-				rf.state = follower
-				rf.votedFor = -1
-				return
-			}
-			if rf.state != leader || rf.currentTerm != term {
-				return
-			}
-			// Replication progress will be handled in a later step.
-		}(peer)
+		next := rf.nextIndex[server]
+		end := len(rf.log)
+		if end-next > rf.batch {
+			end = next + rf.batch
+		}
+		args := AppendEntriesArgs{
+			Term: rf.currentTerm, LeaderID: rf.me, PrevLogIndex: next - 1,
+			PrevLogTerm: rf.log[next-1].Term, LeaderCommit: rf.commitIndex,
+			Entries: append([]LogEntry(nil), rf.log[next:end]...),
+		}
+		rf.mux.Unlock()
+		var reply AppendEntriesReply
+		if !rf.sendAppendEntries(server, &args, &reply) {
+			continue
+		}
+		rf.mux.Lock()
+		rf.handleReplyLocked(server, args, reply)
+		rf.mux.Unlock()
+	}
+}
+
+func (rf *Raft) handleReplyLocked(server int, args AppendEntriesArgs, reply AppendEntriesReply) {
+	if rf.stopped {
+		return
+	}
+	if reply.Term > rf.currentTerm {
+		rf.currentTerm = reply.Term
+		rf.state = follower
+		rf.votedFor = -1
+		rf.saveLocked(len(rf.log))
+		return
+	}
+	if rf.state != leader || rf.currentTerm != args.Term || reply.Term != args.Term {
+		return
+	}
+	if reply.Success {
+		matched := args.PrevLogIndex + len(args.Entries)
+		if matched > rf.matchIndex[server] {
+			rf.matchIndex[server] = matched
+			rf.nextIndex[server] = matched + 1
+			rf.advanceLocked()
+		}
+	} else if args.PrevLogIndex > rf.matchIndex[server] {
+		rf.nextIndex[server] = args.PrevLogIndex
+	}
+	if rf.nextIndex[server] < len(rf.log) {
+		signal(rf.wake[server])
 	}
 }
 
@@ -271,25 +261,10 @@ func (rf *Raft) electionLoop() {
 // believes it is the leader
 func (rf *Raft) GetState() (int, int, bool) {
 	rf.mux.Lock()
-	var me int
-	var term int
-	var isleader bool
-	// Your code here (3A)
-	me = rf.me
-	term = rf.currentTerm
-	isleader = (rf.state == leader)
-	rf.mux.Unlock()
-	return me, term, isleader
+	defer rf.mux.Unlock()
+	return rf.me, rf.currentTerm, rf.state == leader && !rf.stopped
 }
 
-// RequestVoteArgs
-// ===============
-//
-// # Example RequestVote RPC arguments structure
-//
-// Please note
-// ===========
-// Field names must start with capital letters!
 type RequestVoteArgs struct {
 	// Your data here (3A, 3B)
 	Term         int
@@ -340,6 +315,14 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 		return
 	}
 
+	oldTerm, oldCommit, from := rf.currentTerm, rf.commitIndex, len(rf.log)
+	defer func() {
+		if oldTerm != rf.currentTerm || oldCommit != rf.commitIndex || from < len(rf.log) {
+			if !rf.saveLocked(from) {
+				reply.Success = false
+			}
+		}
+	}()
 	if rf.currentTerm < args.Term {
 		rf.currentTerm = args.Term
 		rf.votedFor = -1
@@ -365,11 +348,24 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 		}
 		if rf.log[index].Term != entry.Term {
 			// Preserve the matching prefix and replace the conflicting suffix.
+			if index <= rf.commitIndex {
+				return
+			}
+			from = index
 			rf.log = append(rf.log[:index], args.Entries[i:]...)
 			break
 		}
 	}
 
+	// Never commit beyond the prefix verified by this RPC.
+	limit := args.PrevLogIndex + len(args.Entries)
+	if args.LeaderCommit < limit {
+		limit = args.LeaderCommit
+	}
+	if limit > rf.commitIndex {
+		rf.commitIndex = limit
+		signal(rf.applyWake)
+	}
 	reply.Success = true
 
 }
@@ -386,6 +382,17 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	reply.VoteGranted = false
 	reply.Term = rf.currentTerm
 
+	if rf.stopped {
+		return
+	}
+	oldTerm, oldVote := rf.currentTerm, rf.votedFor
+	defer func() {
+		if oldTerm != rf.currentTerm || oldVote != rf.votedFor {
+			if !rf.saveLocked(len(rf.log)) {
+				reply.VoteGranted = false
+			}
+		}
+	}()
 	if args.Term < rf.currentTerm {
 		return
 	}
@@ -419,48 +426,6 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 
 }
 
-// sendRequestVote
-// ===============
-//
-// # Example code to send a RequestVote RPC to a server
-//
-// server int -- index of the target server in
-// rf.peers[]
-//
-// args *RequestVoteArgs -- RPC arguments in args
-//
-// reply *RequestVoteReply -- RPC reply
-//
-// The types of args and reply passed to Call() must be
-// the same as the types of the arguments declared in the
-// handler function (including whether they are pointers)
-//
-// The rpc package simulates a lossy network, in which servers
-// may be unreachable, and in which requests and replies may be lost
-//
-// # Call() sends a request and waits for a reply
-//
-// If a reply arrives within a timeout interval, Call() returns true;
-// otherwise Call() returns false
-//
-// # Thus Call() may not return for a while
-//
-// A false return can be caused by a dead server, a live server that
-// can't be reached, a lost request, or a lost reply
-//
-// Call() is guaranteed to return (perhaps after a delay)
-// *except* if the handler function on the server side does not return
-//
-// Thus there
-// is no need to implement your own timeouts around Call()
-//
-// Please look at the comments and documentation in ../rpc/rpc.go
-// for more details
-//
-// If you are having trouble getting RPC to work, check that you have
-// capitalized all field names in the struct passed over RPC, and
-// that the caller passes the address of the reply struct with "&",
-// not the struct itself
 func (rf *Raft) sendRequestVote(server int, args *RequestVoteArgs, reply *RequestVoteReply) bool {
 	ok := rf.peers[server].Call("Raft.RequestVote", args, reply)
 	return ok
@@ -470,26 +435,7 @@ func (rf *Raft) sendAppendEntries(server int, args *AppendEntriesArgs, reply *Ap
 	return rf.peers[server].Call("Raft.AppendEntries", args, reply)
 }
 
-// PutCommand
-// =====
-//
-// The service using Raft (e.g. a k/v server) wants to start
-// agreement on the next command to be appended to Raft's log
-//
-// # If this server is not the leader, return false
-//
-// # Otherwise start the agreement and return immediately
-//
-// There is no guarantee that this command will ever be committed to
-// the Raft log, since the leader may fail or lose an election
-//
-// The first return value is the index that the command will appear at
-// if it is ever committed
-//
-// # The second return value is the current term
-//
-// The third return value is true if this server believes it is
-// the leader
+// PutCommand accepts a proposal. Only ApplyCommand signals commitment.
 func (rf *Raft) PutCommand(command interface{}) (int, int, bool) {
 	rf.mux.Lock()
 	defer rf.mux.Unlock()
@@ -497,85 +443,100 @@ func (rf *Raft) PutCommand(command interface{}) (int, int, bool) {
 	if rf.stopped || rf.state != leader {
 		return -1, term, false
 	}
-	rf.log = append(rf.log, LogEntry{Term: term, Command: command})
-	index := len(rf.log) - 1
+	index, ok := rf.appendLocked(command)
+	return index, term, ok
+}
+
+func (rf *Raft) appendLocked(command interface{}) (int, bool) {
+	index := len(rf.log)
+	rf.log = append(rf.log, LogEntry{Term: rf.currentTerm, Command: command})
+	if !rf.saveLocked(index) {
+		return -1, false
+	}
 	rf.matchIndex[rf.me] = index
 	rf.nextIndex[rf.me] = index + 1
-	return index, term, true
-}
-
-// Stop
-// ====
-//
-// The tester calls Stop() when a Raft instance will not
-// be needed again
-//
-// You are not required to do anything
-// in Stop(), but it might be convenient to (for example)
-// turn off debug output from this instance
-func (rf *Raft) Stop() {
-	// Your code here, if desired
-	rf.mux.Lock()
-	rf.stopped = true
-	rf.mux.Unlock()
-}
-
-// NewPeer
-// ====
-//
-// # The service or tester wants to create a Raft server
-//
-// The port numbers of all the Raft servers (including this one)
-// are in peers[]
-//
-// This server's port is peers[me]
-//
-// All the servers' peers[] arrays have the same order
-//
-// applyCh
-// =======
-//
-// applyCh is a channel on which the tester or service expects
-// Raft to send ApplyCommand messages
-//
-// NewPeer() must return quickly, so it should start Goroutines
-// for any long-running work
-func NewPeer(peers []*rpc.ClientEnd, me int, applyCh chan ApplyCommand) *Raft {
-	rf := &Raft{}
-	rf.peers = peers
-	rf.me = me
-
-	if kEnableDebugLogs {
-		peerName := peers[me].String()
-		logPrefix := fmt.Sprintf("%s ", peerName)
-		if kLogToStdout {
-			rf.logger = log.New(os.Stdout, peerName, log.Lmicroseconds|log.Lshortfile)
-		} else {
-			err := os.MkdirAll(kLogOutputDir, os.ModePerm)
-			if err != nil {
-				panic(err.Error())
-			}
-			logOutputFile, err := os.OpenFile(fmt.Sprintf("%s/%s.txt", kLogOutputDir, logPrefix), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0755)
-			if err != nil {
-				panic(err.Error())
-			}
-			rf.logger = log.New(logOutputFile, logPrefix, log.Lmicroseconds|log.Lshortfile)
-		}
-		rf.logger.Println("logger initialized")
-	} else {
-		rf.logger = log.New(ioutil.Discard, "", 0)
+	if len(rf.peers) == 1 {
+		rf.advanceLocked()
 	}
+	for _, ch := range rf.wake {
+		signal(ch)
+	}
+	return index, true
+}
 
-	// Your initialization code here (3A, 3B)
+func (rf *Raft) advanceLocked() {
+	// A quorum must confirm an entry from this leader's own term.
+	for n := len(rf.log) - 1; n > rf.commitIndex && rf.log[n].Term == rf.currentTerm; n-- {
+		count := 0
+		for _, m := range rf.matchIndex {
+			if m >= n {
+				count++
+			}
+		}
+		if count > len(rf.peers)/2 {
+			rf.commitIndex = n
+			if rf.saveLocked(len(rf.log)) {
+				signal(rf.applyWake)
+			}
+			return
+		}
+	}
+}
 
-	rf.currentTerm = 0
-	rf.votedFor = -1
-	rf.state = follower
-	rf.log = []LogEntry{{Term: 0}}
+// One consumer preserves order. Never block application delivery under mux.
+func (rf *Raft) apply() {
+	for i := 1; ; {
+		select {
+		case <-rf.done:
+			return
+		case <-rf.applyWake:
+		}
+		for {
+			rf.mux.Lock()
+			if rf.stopped || i > rf.commitIndex {
+				rf.mux.Unlock()
+				break
+			}
+			msg := ApplyCommand{Index: i, Command: rf.log[i].Command}
+			rf.mux.Unlock()
+			select {
+			case <-rf.done:
+				return
+			case rf.applyCh <- msg:
+				i++
+			}
+		}
+	}
+}
 
-	rf.resetElectionDeadlineLocked()
+func (rf *Raft) Stop() {
+	rf.mux.Lock()
+	defer rf.mux.Unlock()
+	rf.stopLocked()
+}
+func (rf *Raft) stopLocked() {
+	if !rf.stopped {
+		rf.stopped = true
+		close(rf.done)
+		if rf.store != nil {
+			rf.store.f.Close()
+		}
+	}
+}
 
-	go rf.electionLoop()
+type Endpoint interface {
+	Call(string, interface{}, interface{}) bool
+}
 
+// NewPeer preserves the original in-memory simulator API.
+func NewPeer(peers []*rpc.ClientEnd, me int, ch chan ApplyCommand) *Raft {
+	ends := make([]Endpoint, len(peers))
+	for i, p := range peers {
+		ends[i] = p
+	}
+	rf, err := Open(ends, me, ch, "", 64)
+	if err != nil {
+		panic(err)
+	}
 	return rf
 }

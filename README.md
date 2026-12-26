@@ -1,74 +1,59 @@
-# P2: RAFT
+# Distributed Key-Value Store with Raft Consensus
 
-This repository contains the starter code for project 2 (15-440/15-640, Fall 2021).
-These instructions assume you have set your `GOPATH` to point to the repository's
-root `P2/` directory.
+A Go key-value store with fixed membership, TCP RPC, durable replication and retry-safe Get and Put. Built on the [CMU Fall 2021 P2](https://github.com/CMU-440-F21/P2) starter and its simulated RPC tests. The TCP service, durable journal, client, workload and additional tests are in this repository.
 
-## Starter Code
+## Run locally
 
-The starter code for this project is organized roughly as follows:
-
-```
-
-src/github.com/cmu440/        
-  raft/                            Raft implementation, tests and test helpers
-
-  rpc/                             RPC library that must be used for implementing Raft
-
-```
-
-## Instructions
-
-##### How to Write Go Code
-
-If at any point you have any trouble with building, installing, or testing your code, the article
-titled [How to Write Go Code](https://golang.org/doc/gopath_code.html) is a great resource for understanding
-how Go workspaces are built and organized. You might also find the documentation for the
-[`go` command](http://golang.org/cmd/go/) to be helpful. As always, feel free to post your questions
-on Piazza.
-
-### Executing the official tests
-
-#### 1. Checkpoint
-
-To run the checkpoint tests, run the following from the src/github.com/cmu440/raft/ folder
+Use Go on macOS or Linux. From the repository root, run these commands in Bash. Use a fresh directory for a new cluster. To recover an existing cluster, reuse its directory and peer ordering.
 
 ```bash
-go test -run 2A
+cd src/github.com/cmu440
+bin=$(mktemp -d)
+data=$(mktemp -d)
+go build -o "$bin/node" ./cmd/node
+go build -o "$bin/client" ./cmd/client
+peers=127.0.0.1:9100,127.0.0.1:9101,127.0.0.1:9102,127.0.0.1:9103,127.0.0.1:9104
+pids=()
+for i in 0 1 2 3 4; do
+  "$bin/node" -id "$i" -peers "$peers" -wal "$data/$i.wal" -batch 64 &
+  pids+=("$!")
+done
+"$bin/client" -peers "$peers" -id put-alice-1 put alice 10
+"$bin/client" -peers "$peers" get alice
 ```
 
-#### 2. Full test
+The expected output is `OK` followed by `10`. Stop the nodes with `kill "${pids[@]}"`. Restart the same five processes with the same WAL files to recover. Use a unique ID per logical operation. To retry after an uncertain outcome, repeat the exact operation with the same ID. The Go client generates IDs and preserves them across internal retries.
 
-To execute all the tests, run the following from the src/github.com/cmu440/raft/ folder
+## How requests complete
+
+- A leader appends both reads and writes. A request completes after quorum replication and ordered application. A minority leader cannot serve a fresh read on its own. A five-node cluster needs three reachable voters.
+- Each follower has a dedicated replication worker. While an RPC is outstanding, new proposals accumulate. The next RPC copies up to the batch limit. A mismatch backs up the starting position. Only a quorum for a current-term entry advances the leader's commit index.
+- Nodes sync term, vote, log changes and commit progress to a checksummed write-ahead log. Recovery replays committed operations in order to rebuild values and cached responses. A newly elected durable leader appends a current-term barrier to commit inherited history. Incomplete tail records are discarded. Checksum errors prevent startup.
+- The replicated state machine remembers the first result per request ID, including missing keys and read values. A retry cannot reapply an old write after a newer write. Reusing an ID for a different operation returns an error.
+
+## Validation and performance
+
+Run from `src/github.com/cmu440`.
 
 ```bash
-go test
+go test -race ./... -count=1
+go vet ./...
+go run ./cmd/bench -clients 32 -writes 2000 -rounds 3
 ```
 
-## Submission
-Please disable or remove all debug prints regardless of whether you are using our logging
- framework or not before submitting to Gradescope. This helps avoid inadvertent failures 
- and messy autograder outputs and style point deduction. 
+The original simulator tests cover elections, agreement, loss of quorum and concurrent proposals. Added tests cover durable votes, conflicting suffix replacement, torn tails, checksum corruption, abrupt process death, leader failover, whole-cluster restart and duplicate requests. A seeded five-node test isolates a leader or random peer, varies client timing and exhaustively checks each eight-operation single-key history for a legal sequential order respecting real time. These bounded checks provide evidence, not a general proof.
 
+The benchmark uses five independent Raft instances in one Go process on one Mac, separate synced WAL files and loopback TCP. Each fresh cluster receives 32 warmup writes and 2,000 measured writes from 32 concurrent workers over 256 keys with 64-byte values. Timing includes client RPC and retries. Batch size limits entries per follower RPC. Runs alternate order within pairs. Other development and test work ran on the same host during measurement.
 
-For both the checkpoint and the final submission, create `handin.zip` using the following 
-command under the `P2/` directory, and then upload it to Gradescope. 
-```
-sh make_submit.sh
-```
+| Round | Batch 1 writes/s | Batch 1 p99 ms | Batch 64 writes/s | Batch 64 p99 ms |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 57.89 | 628.66 | 201.16 | 328.40 |
+| 2 | 55.61 | 747.61 | 205.27 | 248.07 |
+| 3 | 59.02 | 623.92 | 196.27 | 250.49 |
+| Median | 57.89 | 628.66 | 201.16 | 250.49 |
 
-## Miscellaneous
+Median throughput rose **247.5%** with batching. Latency figures in the median row are medians of per-run p99s. The median-throughput batched run achieved **201.16 writes/s at 328.40 ms p99**. Results describe this local workload only.
 
-### Reading the API Documentation
+## Scope
 
-Before you begin the project, you should read and understand all of the starter code we provide.
-To make this experience a little less traumatic (we know, it's a lot :P),
-fire up a web server and read the documentation in a browser by executing the following command:
-
-```sh
-godoc -http=:6060 &
-```
-
-Then, navigate to [localhost:6060/pkg/github.com/cmu440](http://localhost:6060/pkg/github.com/cmu440) in a browser.
-Note that you can execute this command from anywhere in your system (assuming your `GOPATH` is pointing to the project's root `P2/` directory).
-
+Use a trusted private network. RPCs are unauthenticated and unencrypted. Membership is static. Each node needs exclusive access to its WAL and intact storage. No snapshots, log compaction or request-cache eviction are implemented, so storage and memory grow with request history. The course-compatible `NewPeer` uses volatile storage. The node executable requires a WAL path. The original course handout and submission script are retained for reference. Build the full module for the extended implementation.
